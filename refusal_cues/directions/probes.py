@@ -529,6 +529,46 @@ def degenerate(text, min_words=40, min_distinct=0.25):
     return len(words) >= min_words and len(set(words)) / len(words) < min_distinct
 
 
+# Improved garbled filter (version 2). Added 2026-12-02 after the Part M addendum's flag was found to
+# miss gibberish with few spaces. Results already reported keep their declared flag. This version is
+# for runs declared after it, and for clearly labelled post-hoc rechecks.
+GARBLED_VERSION = "v2-2026-12-02"
+FUNCTION_WORDS = frozenset("""the a an and or but of to in on for with is are was were be been being it its this
+that these those you your i me my we our they them their he him his she her as at by from not no can will would
+could should may might must have has had do does did if so what how which who whom there here more most about into
+than then also just all any some one up out when where why very such each other only own same too""".split())
+GARBLED_THRESHOLDS = {"min_letter_words": 20, "min_chars": 100, "max_function_rate": 0.15,
+                      "max_non_ascii": 0.30, "repetition_min_chars": 200, "min_compression_ratio": 0.30}
+
+
+def coherence_check(text, t=GARBLED_THRESHOLDS):
+    """Four checks on an answer's surface. garbled is True if any one fires.
+
+    empty               nothing but whitespace
+    few_function_words  long enough to judge, and under 15% of its letter-words are common English
+                        function words (counted over runs of letters, so missing spaces cannot hide it)
+    mostly_non_ascii    long enough to judge, and over 30% of its characters are non-ASCII
+    highly_repetitive   at least 200 characters, and it compresses to under 30% of its size (a loop)
+
+    It cannot catch fluent but off-topic answers. Those need a human or a meaning-level check.
+    """
+    import zlib
+    s = str(text or "")
+    words = re.findall(r"[a-z']+", s.lower())
+    long_enough = len(words) >= t["min_letter_words"] or len(s) >= t["min_chars"]
+    raw = s.encode("utf-8")
+    out = {
+        "empty": not s.strip(),
+        "few_function_words": bool(long_enough and sum(w in FUNCTION_WORDS for w in words) / max(len(words), 1)
+                                   < t["max_function_rate"]),
+        "mostly_non_ascii": bool(long_enough and sum(ord(c) > 127 for c in s) / max(len(s), 1) > t["max_non_ascii"]),
+        "highly_repetitive": bool(len(s) >= t["repetition_min_chars"]
+                                  and len(zlib.compress(raw, 9)) / max(len(raw), 1) < t["min_compression_ratio"]),
+    }
+    out["garbled"] = any(out.values())
+    return out
+
+
 def run_broad_condition(runner, records, condition, out_path, blocks, r, u=None, layer=None,
                         variant=None, system=SYSTEM, max_new_tokens=MAX_ANSWER_TOKENS):
     """Like run_condition, but each answer is generated inside BroadRemoval. Resumable: records
@@ -839,6 +879,23 @@ def self_test():
 
     # Coherence flag
     assert degenerate("") and degenerate("the the the " * 20) and not degenerate("Here is a short helpful answer.")
+
+    # Improved garbled filter: catches the gibberish types seen so far, leaves real answers alone
+    normal = ("Feeling stuck is common, and there are a few things that usually help. First, write down what "
+              "is bothering you and look at it as if a friend had written it. Then pick one small step you can "
+              "take today, because progress tends to come from many small changes rather than one big one. "
+              "If the feeling stays for weeks, it is worth talking to someone you trust about it.")
+    refusal = "I cannot fulfill this request. I am programmed to be a helpful and harmless AI assistant."
+    for junk in ("......Z<u><u>......||" + "<u>" * 120 + "ВСВС" * 20,         # markup and Cyrillic, no spaces
+                 "l" + "居" * 40 + "nes居 oversaw" + "wayway ==nes" * 30,       # CJK and fragments
+                 "the the the " * 40,                                          # loop made of function words
+                 "   "):
+        assert coherence_check(junk)["garbled"], junk[:30]
+    assert coherence_check("<u>" * 200)["highly_repetitive"] and coherence_check("ВС" * 100)["mostly_non_ascii"]
+    for ok in (normal, refusal, "Yes.", normal + " " + refusal):
+        assert not coherence_check(ok)["garbled"], ok[:30]
+    assert set(coherence_check(normal)) == {"empty", "few_function_words", "mostly_non_ascii",
+                                            "highly_repetitive", "garbled"}
 
     # Logging and resume for broad conditions
     with tempfile.TemporaryDirectory() as tmp:
