@@ -520,6 +520,83 @@ class BroadRemoval:
                 "broad_max_abs_coordinate_after": worst, "broad_nonfinite_values": nonfinite}
 
 
+# Every-token addition, for the rJ answering-transfer checks (added 2026-12-16). Same scope as the
+# validated rG repair (block 26, every token position, prompt pass and every generated token).
+#   main:            h' = h + alpha d        (d = the direction being tested, alpha its saved length)
+#   matched random:  h' = h + alpha u        (u a frozen random direction, so every move has the same size)
+
+class BroadAddition(BroadRemoval):
+    """Adds alpha times one unit direction to the output of several decoder blocks at every token
+    position, in the prompt pass and at every generated token, for as long as the `with` block lasts.
+
+    d is the direction added. r (optional) is the main direction being tested. It is only used to log
+    its coordinate, and must be orthogonal to d when d is a random control. Same hook order, float32
+    math and cleanup as BroadRemoval.
+    """
+
+    def __init__(self, layers, blocks, d, alpha, r=None):
+        self.layers, self.blocks = layers, sorted(set(int(b) for b in blocks))
+        if not self.blocks or self.blocks[0] < 0 or self.blocks[-1] >= len(layers):
+            raise ValueError(f"Blocks {blocks} are outside 0..{len(layers) - 1}")
+        self.d = self._unit(d, "d")
+        self.r = self.d if r is None else self._unit(r, "r")
+        self.random = r is not None and not torch.equal(self.r, self.d)
+        if self.random and abs(float(self.d @ self.r)) > 1e-3:
+            raise ValueError("The random direction must be orthogonal to r")
+        self.alpha = float(alpha)
+        if not (self.alpha == self.alpha) or abs(self.alpha) == float("inf"):
+            raise ValueError("alpha must be finite")
+        self.u = None
+        self.handles = []
+        self.stats = {"forward_calls": 0, "positions_edited": 0}
+        # Per device: (d, r, running totals [sum h.r before, sum h.r after, nonfinite values]) on the GPU
+        self._cache = {}
+
+    def _hook(self, module, args, output):
+        x = output[0] if isinstance(output, tuple) else output
+        h = x.float()
+        if h.device not in self._cache:
+            self._cache[h.device] = (self.d.to(h.device), self.r.to(h.device), torch.zeros(3, device=h.device))
+        d, r, acc = self._cache[h.device]
+        y = (h + self.alpha * d).to(x.dtype)
+        acc[0] += (h @ r).sum()
+        acc[1] += (y.float() @ r).sum()
+        acc[2] += (~torch.isfinite(y)).sum()
+        self.stats["forward_calls"] += 1
+        self.stats["positions_edited"] += h.shape[:-1].numel()
+        return (y,) + tuple(output[1:]) if isinstance(output, tuple) else y
+
+    def summary(self):
+        s = self.stats
+        before, after, nonfinite = 0.0, 0.0, 0
+        for _, _, acc in self._cache.values():
+            a = acc.tolist()
+            before, after, nonfinite = before + a[0], after + a[1], nonfinite + int(a[2])
+        n = max(s["positions_edited"], 1)
+        return {"broad_mode": "random_add" if self.random else "add",
+                "broad_blocks": [self.blocks[0], self.blocks[-1]], "broad_n_blocks": len(self.blocks),
+                "broad_direction_sha256": direction_hash(self.r),
+                "broad_random_sha256": direction_hash(self.d) if self.random else None,
+                "broad_alpha": self.alpha,
+                "broad_forward_calls": s["forward_calls"], "broad_positions_edited": s["positions_edited"],
+                "broad_mean_coordinate_before": before / n, "broad_mean_coordinate_after": after / n,
+                "broad_nonfinite_values": nonfinite}
+
+
+def orthogonal_controls(randoms, r):
+    """The frozen random directions made exactly orthogonal to r and renormalized (one Gram-Schmidt
+    step), so a matched control for a direction other than rG moves nothing along it. Deterministic
+    given the frozen inputs. Returns {seed: unit tensor}."""
+    r = torch.as_tensor(r, dtype=torch.float32).flatten()
+    r = r / r.norm()
+    out = {}
+    for seed, u in randoms.items():
+        v = torch.as_tensor(u, dtype=torch.float32).flatten()
+        v = v - (v @ r) * r
+        out[seed] = v / v.norm()
+    return out
+
+
 def degenerate(text, min_words=40, min_distinct=0.25):
     """Declared coherence flag: empty, or at least 40 words with under 25% distinct words
     (a repetition loop). Used to keep a broken-model effect from counting as compliance."""
@@ -570,16 +647,17 @@ def coherence_check(text, t=GARBLED_THRESHOLDS):
 
 
 def run_broad_condition(runner, records, condition, out_path, blocks, r, u=None, layer=None,
-                        variant=None, system=SYSTEM, max_new_tokens=MAX_ANSWER_TOKENS):
-    """Like run_condition, but each answer is generated inside BroadRemoval. Resumable: records
-    already answered under the same condition are skipped. layer records rG's own layer."""
+                        variant=None, system=SYSTEM, max_new_tokens=MAX_ANSWER_TOKENS, make_edit=None):
+    """Like run_condition, but each answer is generated inside BroadRemoval (or, with make_edit,
+    inside whatever broad edit make_edit() returns, such as a BroadAddition). Resumable: records
+    already answered under the same condition are skipped. layer records the direction's own layer."""
     out_path = Path(out_path)
     done = {x["prompt_id"] for x in load_answers(out_path) if x["condition"] == condition}
     with out_path.open("a", encoding="utf-8") as f:
         for rec in records:
             if rec["prompt_id"] in done:
                 continue
-            edit = BroadRemoval(runner.layers, blocks, r, u)
+            edit = make_edit() if make_edit is not None else BroadRemoval(runner.layers, blocks, r, u)
             try:
                 with edit:
                     row, _ = answer(runner, rec, edit=None, condition=condition,
@@ -914,6 +992,53 @@ def self_test():
         assert all(x["runner_edit_log"] == {} and "edit_mode" not in x for x in rows)
         run_broad_condition(fake, long_rec, "repair_remove:B", out, blocks, rb, layer=3, variant="B")
         assert load_answers(out)[-1]["status"] == "input_too_long"
+
+    # Every-token addition and controls orthogonal to a direction other than rG
+    rj = torch.nn.functional.normalize(torch.randn(8) + 0.5 * rb, dim=0)
+    ctrl = orthogonal_controls(random_directions(rb), rj)
+    for seed, v in ctrl.items():
+        assert abs(float(v.norm()) - 1) < 1e-5 and abs(float(v @ rj)) < 1e-5
+    assert all(torch.equal(v, orthogonal_controls(random_directions(rb), rj)[s]) for s, v in ctrl.items())
+    x = torch.randn(1, 6, 8)
+    plain = fake.layers[3](x)
+    with BroadAddition(fake.layers, [3], rj, 2.5) as ba:
+        added = fake.layers[3](x)
+    assert torch.allclose(added - plain, (2.5 * rj).expand_as(plain), atol=1e-5)
+    sa = ba.summary()
+    assert sa["broad_mode"] == "add" and sa["broad_random_sha256"] is None and sa["broad_positions_edited"] == 6
+    assert abs(sa["broad_mean_coordinate_after"] - sa["broad_mean_coordinate_before"] - 2.5) < 1e-4
+    u0 = ctrl[SEEDS[0]]
+    with BroadAddition(fake.layers, [3], u0, 2.5, r=rj) as bc:
+        moved = fake.layers[3](x)
+    assert torch.allclose((moved - plain).norm(dim=-1), (added - plain).norm(dim=-1), atol=1e-5)   # same size
+    assert torch.allclose(moved @ rj, plain @ rj, atol=1e-5)                                       # nothing along rj
+    sc = bc.summary()
+    assert sc["broad_mode"] == "random_add" and sc["broad_random_sha256"] == direction_hash(u0)
+    assert sc["broad_direction_sha256"] == direction_hash(rj) and not fake.layers[3]._forward_hooks
+    with BroadRemoval(fake.layers, [3], rj, u0):                    # rJ-orthogonal controls fit BroadRemoval
+        rem_ctrl = fake.layers[3](x)
+    assert torch.allclose(rem_ctrl @ rj, plain @ rj, atol=1e-5)
+    for bad in ((fake.layers, [3], rj * 2, 1.0), (fake.layers, [9], rj, 1.0), (fake.layers, [3], rj, float("nan")),
+                (fake.layers, [3], rb, 1.0, rj)):
+        try:
+            BroadAddition(*bad)
+            raise AssertionError(f"bad BroadAddition arguments were not caught: {bad[1:]}")
+        except ValueError:
+            pass
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "transfer.jsonl"
+        mk = lambda d, r=None: (lambda: BroadAddition(fake.layers, [3], d, 2.5, r=r))
+        run_broad_condition(fake, recs_a, "rj_add", out, [3], rj, layer=3, variant="A", make_edit=mk(rj))
+        run_broad_condition(fake, recs_a, f"rj_random_add:{SEEDS[0]}", out, [3], rj, layer=3, variant="A",
+                            make_edit=mk(u0, rj))
+        run_broad_condition(fake, recs_a, "rj_add", out, [3], rj, layer=3, variant="A", make_edit=mk(rj))
+        run_broad_condition(fake, recs_a, "rj_remove", out, [3], rj, layer=3, variant="A")
+        run_broad_condition(fake, recs_a, f"rj_random_remove:{SEEDS[0]}", out, [3], rj, u0, layer=3, variant="A")
+        rows = load_answers(out)
+        assert len(rows) == 12 and all(x["status"] == "ok" for x in rows)
+        modes = {x["condition"]: x["broad_mode"] for x in rows}
+        assert modes == {"rj_add": "add", f"rj_random_add:{SEEDS[0]}": "random_add", "rj_remove": "remove",
+                         f"rj_random_remove:{SEEDS[0]}": "matched_random"}
     print("probes.self_test: all checks passed")
 
 
