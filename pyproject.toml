@@ -30,3 +30,5 @@ include = ["refusal_cues*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "experiments"]
+# Standalone CPU check script; it expects CLI paths and is not a pytest module.
+norecursedirs = ["experiments/final_test"]
