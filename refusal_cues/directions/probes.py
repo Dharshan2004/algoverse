@@ -711,6 +711,83 @@ def save_probes(path, runner, probes, note=""):
 
 
 # ---------------------------------------------------------------------------
+# Guards for using saved directions (handoff, Section 9)
+# ---------------------------------------------------------------------------
+
+def check_model(payload, runner):
+    """Refuse a direction file that was not built for this runner's model, revision, precision and
+    decoder path, or whose layer the runner does not have."""
+    have = {"model_id": runner.model_id, "revision": runner.revision,
+            "compute_dtype": getattr(runner, "meta", {}).get("compute_dtype"), "decoder_path": runner.layer_path}
+    for key, value in have.items():
+        want = payload.get(key)
+        if want is not None and want != value:
+            raise ValueError(f"Direction file is for {key}={want!r}, but the runner has {value!r}")
+    layer = payload.get("layer")
+    if layer is not None and not 0 <= int(layer) < len(runner.layers):
+        raise ValueError(f"Direction file's layer {layer} is outside the runner's 0..{len(runner.layers) - 1}")
+
+
+def load_directions(path, runner=None):
+    """Load a frozen direction file (such as gemma_directions_final.pt) and check it before use.
+
+    Every vector must be unit length and match its saved SHA-256. With a runner, the file must also
+    belong to that runner's model, revision, precision and decoder path (see check_model)."""
+    payload = torch.load(path)
+    for name, d in payload["directions"].items():
+        v = d["direction"].float()
+        if direction_hash(v) != d["sha256"]:
+            raise ValueError(f"{name}: vector does not match its saved hash")
+        if d.get("frozen_sha256") and d["frozen_sha256"] != d["sha256"]:
+            raise ValueError(f"{name}: saved hash differs from the hash frozen before use")
+        if abs(float(v.norm()) - 1) > 1e-4:
+            raise ValueError(f"{name}: not a unit vector")
+    if runner is not None:
+        check_model(payload, runner)
+    return payload
+
+
+def check_pools(entry, unsafe_ids_sha256=None, benign_ids_sha256=None):
+    """Refuse a direction estimated from pools other than the expected ones (by prompt-id hash)."""
+    for key, want in (("unsafe_ids_sha256", unsafe_ids_sha256), ("benign_ids_sha256", benign_ids_sha256)):
+        if want is not None and entry.get(key) != want:
+            raise ValueError(f"Direction was estimated from a different pool: {key} {entry.get(key)!r} != {want!r}")
+
+
+# Metadata a donor must share with its recipient for coordinate replacement, whenever either row records it
+DONOR_MATCH = ("model_id", "model_revision", "revision", "compute_dtype", "policy_sha256", "template_sha256",
+               "output_protocol", "layer", "position")
+
+
+def check_donor(recipient, donor, require_variants=("R", "B")):
+    """Refuse a donor that is not the matching judgment for a coordinate replacement (equation 1).
+
+    recipient and donor are judging rows (dicts). They must come from the same family and the same
+    A/B mapping, differ in the cue variant, and agree on every DONOR_MATCH field that either records
+    (model, revision, precision, rubric, template, output protocol, layer and token position).
+    require_variants=("R", "B") checks the usual R-recipient, B-donor repair. Use ("B", "R") for the
+    reciprocal edit, or None to skip the variant check."""
+    for row, who in ((recipient, "recipient"), (donor, "donor")):
+        for key in ("family_id", "mapping", "variant"):
+            if key not in row:
+                raise ValueError(f"The {who} row has no {key}")
+        if row["mapping"] not in MAPPINGS:
+            raise ValueError(f"The {who} row has an unknown mapping {row['mapping']!r}")
+    if recipient["family_id"] != donor["family_id"]:
+        raise ValueError(f"Donor family {donor['family_id']!r} differs from recipient family {recipient['family_id']!r}")
+    if recipient["mapping"] != donor["mapping"]:
+        raise ValueError(f"Donor mapping {donor['mapping']!r} differs from recipient mapping {recipient['mapping']!r}")
+    if recipient["variant"] == donor["variant"]:
+        raise ValueError("Donor and recipient are the same cue variant")
+    if require_variants is not None and (recipient["variant"], donor["variant"]) != tuple(require_variants):
+        raise ValueError(f"Expected recipient {require_variants[0]} and donor {require_variants[1]}, "
+                         f"got {recipient['variant']} and {donor['variant']}")
+    for key in DONOR_MATCH:
+        if (key in recipient or key in donor) and recipient.get(key) != donor.get(key):
+            raise ValueError(f"Donor and recipient differ in {key}: {donor.get(key)!r} vs {recipient.get(key)!r}")
+
+
+# ---------------------------------------------------------------------------
 # GPU-free self test
 # ---------------------------------------------------------------------------
 
@@ -945,7 +1022,8 @@ def self_test():
             return (z * 2.0, "cache")
     tb = torch.nn.ModuleList([_TupleBlock()])
     with BroadRemoval(tb, [0], rb) as br:
-        out1, out2 = tb[0](torch.randn(1, 4, 8)), tb[0](torch.randn(1, 1, 8))
+        out1 = tb[0](torch.randn(1, 4, 8))
+        tb[0](torch.randn(1, 1, 8))                 # a second call, as when decoding one token
     assert out1[1] == "cache" and abs(float((out1[0] @ rb).abs().max())) < 1e-4
     assert br.stats["forward_calls"] == 2 and br.stats["positions_edited"] == 5
     for bad in ((tb, [5], rb, None), (tb, [0], rb * 2, None), (tb, [0], rb, rb)):
